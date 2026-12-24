@@ -1,0 +1,156 @@
+//! Serialize complete messages and keep active progress lines below them.
+//! No background task, terminal control codes in pipes, or panics on a closed output.
+use std::{
+    fmt,
+    io::{self, Write},
+    sync::{Arc, Mutex},
+};
+
+static CONSOLE: Mutex<Console> = Mutex::new(Console {
+    rows: Vec::new(),
+    shown: 0,
+});
+
+struct Console {
+    rows: Vec<(Arc<()>, String)>,
+    shown: usize,
+}
+
+fn dimensions() -> Option<(usize, usize)> {
+    #[cfg(all(unix, feature = "terminal"))]
+    {
+        if std::env::var_os("TERM").as_deref() == Some("dumb".as_ref()) {
+            return None;
+        }
+        let size = rustix::termios::tcgetwinsize(io::stderr()).ok()?;
+        if size.ws_col > 1 && size.ws_row > 1 {
+            return Some((size.ws_col as usize - 1, size.ws_row as usize - 1));
+        }
+    }
+    None
+}
+
+fn render(progress: bool, change: impl FnOnce(&mut Console, &mut dyn Write, bool)) {
+    let mut console = CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = io::stderr().lock();
+    let size = if !progress && console.rows.is_empty() && console.shown == 0 {
+        None
+    } else {
+        dimensions()
+    };
+    if console.shown != 0 {
+        let _ = std::write!(out, "\x1b[{}A\r\x1b[J", console.shown);
+    }
+    change(&mut console, &mut out, size.is_some());
+    console.shown = 0;
+    if let Some((width, height)) = size {
+        for (_, row) in console.rows.iter().take(height) {
+            let _ = writeln!(out, "{:.width$}", row);
+        }
+        console.shown = height.min(console.rows.len());
+    }
+    let _ = out.flush();
+}
+
+pub fn error(args: fmt::Arguments<'_>) {
+    let message = args.to_string();
+    render(false, |_, out, _| {
+        let _ = writeln!(out, "{message}");
+    });
+}
+pub fn line(message: &str) {
+    render(false, |_, _, _| {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{message}");
+        let _ = out.flush();
+    });
+}
+
+#[macro_export]
+macro_rules! notice {
+    ($($arg:tt)*) => { $crate::display::error(format_args!($($arg)*)) };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __display_write {
+    ($msg:expr, $($arg:tt)+) => {{
+        use ::std::fmt::Write as _;
+        ::std::write!($msg, $($arg)+).expect("failed to format display message");
+    }};
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __display_flush {
+    ($msg:expr $(,)?) => { ($msg).commit() };
+    ($msg:expr, $($arg:tt)+) => {{
+        let mut message = $msg;
+        $crate::display::write!(message, $($arg)+);
+        message.commit();
+    }};
+}
+
+/// Optionally append one last fragment and commit the entire message.
+pub use crate::__display_flush as flush;
+/// Append formatted text to a local message.
+pub use crate::__display_write as write;
+
+/// Local formatting buffer. Can be moved across threads without holding the console.
+/// Dropping an unfinished message discards it.
+#[must_use]
+#[derive(Default)]
+pub struct Message(String);
+
+impl fmt::Write for Message {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.push_str(text);
+        Ok(())
+    }
+}
+
+impl Message {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn commit(self) {
+        line(&self.0);
+    }
+}
+
+/// Shared handle for one transient row. Only complete frames enter the console.
+#[derive(Default)]
+pub struct Progress(Arc<()>);
+impl Progress {
+    pub fn update(&self, done: bool, args: fmt::Arguments<'_>) {
+        let mut text = args.to_string();
+        text.retain(|c| !c.is_control());
+        render(true, |console, out, tty| {
+            if done || !tty {
+                self.remove(console);
+                let _ = writeln!(out, "{text}");
+            } else if let Some((_, row)) = console
+                .rows
+                .iter_mut()
+                .find(|(owner, _)| Arc::ptr_eq(owner, &self.0))
+            {
+                *row = text;
+            } else {
+                console.rows.push((self.0.clone(), text));
+            }
+        });
+    }
+    fn remove(&self, console: &mut Console) {
+        console
+            .rows
+            .retain(|(owner, _)| !Arc::ptr_eq(owner, &self.0));
+    }
+}
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.0) > 1 {
+            render(false, |console, _, _| self.remove(console));
+        }
+    }
+}

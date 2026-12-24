@@ -1,0 +1,15 @@
+[package]
+name = "hacash-field"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sys = { package = "hacash-sys", path = "../sys" }
+field-derive = { path = "field-derive" }
+base64 = "0.22"
+hex = "0.4"
+
+[dev-dependencies]
+# Test oracle for the handwritten JSON engine.
+serde = "1"
+serde_json = { version = "1", features = ["raw_value"] }

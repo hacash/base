@@ -1,0 +1,16 @@
+[package]
+name = "hacash-sys"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64 = "0.22"
+hex = "0.4"
+sha2 = "0.10"
+sha3 = "0.10"
+
+[features]
+terminal = ["dep:rustix"]
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios"], optional = true }
