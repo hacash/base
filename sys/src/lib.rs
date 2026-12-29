@@ -8,6 +8,7 @@
 //! payloads; there is no side channel beside the error.
 
 mod bytes;
+pub mod diagnostic;
 pub mod display;
 mod encoding;
 mod error;
