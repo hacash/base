@@ -43,9 +43,12 @@ impl Encode for Timestamp {
     }
 }
 
-impl Decode for Timestamp {
-    fn decode(buf: &[u8]) -> Ret<(Self, usize)> {
-        let (value, used) = Uint5::decode(buf)?;
+impl<C: Copy> Decode<C> for Timestamp {
+    fn validate(&self, _ctx: C) -> sys::Ret<()> {
+        Ok(())
+    }
+    fn decode(buf: &[u8], _ctx: C) -> Ret<(Self, usize)> {
+        let (value, used) = Uint5::decode(buf, ())?;
         Ok((Self(value), used))
     }
 }

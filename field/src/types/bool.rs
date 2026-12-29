@@ -25,9 +25,12 @@ impl Encode for Bool {
     }
 }
 
-impl Decode for Bool {
-    fn decode(buf: &[u8]) -> Ret<(Self, usize)> {
-        let (v, n) = Fixed1::decode(buf)?;
+impl<C: Copy> Decode<C> for Bool {
+    fn validate(&self, _ctx: C) -> sys::Ret<()> {
+        Ok(())
+    }
+    fn decode(buf: &[u8], _ctx: C) -> Ret<(Self, usize)> {
+        let (v, n) = Fixed1::decode(buf, ())?;
         if v[0] > 1 {
             return normalf!("Bool value {} invalid", v[0]);
         }

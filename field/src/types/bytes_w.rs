@@ -2,26 +2,16 @@ use std::ops::Deref;
 
 use sys::Ret;
 
-use crate::codec::{Decode, Encode, Reader};
 use crate::types::uint::{Uint1, Uint2, Uint4};
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct BytesW1 {
-    bytes: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct BytesW2 {
-    bytes: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct BytesW4 {
-    bytes: Vec<u8>,
-}
+use crate::{Decode, Encode, Reader};
 
 macro_rules! impl_bytes_w {
     ($name:ident, $len_ty:ty, $int_ty:ty) => {
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+        pub struct $name {
+            bytes: Vec<u8>,
+        }
+
         impl $name {
             pub fn from(buf: Vec<u8>) -> Ret<Self> {
                 <$len_ty>::from_usize(buf.len())?;
@@ -68,9 +58,12 @@ macro_rules! impl_bytes_w {
             }
         }
 
-        impl Decode for $name {
-            fn decode(buf: &[u8]) -> Ret<(Self, usize)> {
-                let mut r = Reader::new(buf);
+        impl<C: Copy> Decode<C> for $name {
+            fn validate(&self, _ctx: C) -> sys::Ret<()> {
+                Ok(())
+            }
+            fn decode(buf: &[u8], _ctx: C) -> Ret<(Self, usize)> {
+                let mut r = Reader::new(buf, ());
                 let count: $len_ty = r.read()?;
                 let bytes = r.read_bytes(count.uint() as usize)?.to_vec();
                 Ok((Self { bytes }, r.used()))

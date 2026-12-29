@@ -1,5 +1,9 @@
+//! Binary and JSON contracts shared by all field types.
+
+use crate::JSONFormater;
 use sys::Ret;
 
+/// Size and encoding must describe the same byte sequence.
 pub trait Encode {
     fn size(&self) -> usize;
     fn encode_to(&self, out: &mut Vec<u8>);
@@ -10,84 +14,40 @@ pub trait Encode {
     }
 }
 
-pub trait Decode: Sized {
-    fn decode(buf: &[u8]) -> Ret<(Self, usize)>;
+/// Decode a prefix and report exactly how many bytes it occupied.
+/// The owner of a format chooses its context. Independent fields can use
+/// `()`. Composite fields pass the same context to each member. A reference
+/// to a larger configuration is a valid copyable context.
+pub trait Decode<C>: Sized {
+    fn decode(buf: &[u8], ctx: C) -> Ret<(Self, usize)>;
+    /// Check a manually constructed value under the same rules as decoding.
+    fn validate(&self, ctx: C) -> Ret<()>;
 }
 
-pub struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+/// Decode one value spanning the entire input. A decoder error propagates
+/// directly. Only a length mismatch calls `mismatch(used, total)`.
+pub fn decode_exact<T: Decode<C>, E: From<sys::Error>, C>(
+    buf: &[u8],
+    ctx: C,
+    mismatch: impl FnOnce(usize, usize) -> E,
+) -> Result<T, E> {
+    let (value, used) = T::decode(buf, ctx)?;
+    if used != buf.len() {
+        return Err(mismatch(used, buf.len()));
+    }
+    Ok(value)
 }
 
-impl<'a> Reader<'a> {
-    pub fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+pub trait ToJSON {
+    fn to_json(&self) -> String {
+        self.to_json_fmt(&JSONFormater::default())
     }
 
-    pub fn read<T: Decode>(&mut self) -> Ret<T> {
-        let (v, used) = T::decode(&self.buf[self.pos..])?;
-        self.pos += used;
-        Ok(v)
-    }
-
-    /// Bounds-check and advance the cursor without returning the skipped bytes.
-    pub fn skip(&mut self, n: usize) -> Ret<()> {
-        if self.pos + n > self.buf.len() {
-            return normalf!(
-                "buffer too short: need {} got {}",
-                n,
-                self.buf.len() - self.pos
-            );
-        }
-        self.pos += n;
-        Ok(())
-    }
-
-    pub fn read_bytes(&mut self, n: usize) -> Ret<&'a [u8]> {
-        let start = self.pos;
-        self.skip(n)?;
-        Ok(&self.buf[start..self.pos])
-    }
-
-    /// Decode from the remaining slice via `decode`, then advance by the
-    /// reported byte count. Dynamic dispatch still takes `&[u8]`.
-    pub fn read_with<T, F>(&mut self, decode: F) -> Ret<T>
-    where
-        F: FnOnce(&[u8]) -> Ret<(T, usize)>,
-    {
-        let (value, used) = decode(&self.buf[self.pos..])?;
-        self.skip(used)?;
-        Ok(value)
-    }
-
-    pub fn used(&self) -> usize {
-        self.pos
-    }
-
-    pub fn remaining(&self) -> usize {
-        self.buf.len() - self.pos
-    }
+    fn to_json_fmt(&self, fmt: &JSONFormater) -> String;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn skip_and_read_with_advance_the_cursor() {
-        let buf = [1u8, 2, 3, 4];
-        let mut r = Reader::new(&buf);
-        r.skip(1).unwrap();
-        assert_eq!(r.used(), 1);
-        let n: u8 = r
-            .read_with(|rest| {
-                assert_eq!(rest, &[2, 3, 4]);
-                Ok((rest[0], 1usize))
-            })
-            .unwrap();
-        assert_eq!(n, 2);
-        assert_eq!(r.used(), 2);
-        let err = r.skip(8).unwrap_err();
-        assert_eq!(err.msg, "buffer too short: need 8 got 2");
-    }
+/// Populate an existing value from JSON.
+#[allow(clippy::wrong_self_convention)]
+pub trait FromJSON<C> {
+    fn from_json(&mut self, json: &str, ctx: C) -> Ret<()>;
 }

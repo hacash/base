@@ -92,8 +92,11 @@ impl<const N: usize> Encode for Fixed<N> {
     }
 }
 
-impl<const N: usize> Decode for Fixed<N> {
-    fn decode(buf: &[u8]) -> Ret<(Self, usize)> {
+impl<C: Copy, const N: usize> Decode<C> for Fixed<N> {
+    fn validate(&self, _ctx: C) -> sys::Ret<()> {
+        Ok(())
+    }
+    fn decode(buf: &[u8], _ctx: C) -> Ret<(Self, usize)> {
         if buf.len() < N {
             return normalf!("buffer too short for Fixed<{}>", N);
         }

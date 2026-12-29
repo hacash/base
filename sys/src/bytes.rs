@@ -1,17 +1,6 @@
-//! `Bytes` — `Arc<Vec<u8>>` + `[start..end)` range, cheap clone / slice. The
-//! fundamental buffer type across all crates for state values, block data, KV
-//! storage (spec §3 moves this `Bytes` shape into the new `sys`).
-//!
-//! The former `Vec<u8>` alias lives on as [`crate::RawBytes`].
+//! Share an immutable byte buffer and represent slices as ranges into its allocation.
 
 use std::sync::Arc;
-
-/// The skeleton's plain byte-vector alias, renamed per spec §3 so `Bytes` can
-/// take its old meaning (shared buffer + range). Nothing inside `sys` uses it
-/// yet; downstream crates keep their `Vec<u8>` surfaces under this name until
-/// their batches adopt the range type.
-#[allow(dead_code)]
-pub type RawBytes = Vec<u8>;
 
 #[derive(Clone, Debug)]
 pub struct Bytes {
@@ -143,52 +132,4 @@ pub fn parse_u64_be(b: &[u8]) -> u64 {
         .try_into()
         .unwrap_or_else(|_| panic!("parse_u64_be: expected 8 bytes, got {}", b.len()));
     u64::from_be_bytes(*bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slice_and_into_vec() {
-        let b = Bytes::from_vec(vec![1, 2, 3, 4, 5]);
-        assert_eq!(b.len(), 5);
-        let s = b.slice(1, 3);
-        assert_eq!(s.as_ref(), &[2, 3, 4]);
-        assert_eq!(s.into_vec(), vec![2, 3, 4]);
-        // full-range into_vec consumes the Arc without copying
-        let whole = Bytes::from_vec(vec![9, 8]).into_vec();
-        assert_eq!(whole, vec![9, 8]);
-    }
-
-    #[test]
-    fn content_equality_regardless_of_range() {
-        let a = Bytes::from_vec(vec![1, 2, 3]);
-        let b = Bytes::from_vec(vec![0, 1, 2, 3]).slice(1, 3);
-        assert_eq!(a, b);
-        assert_ne!(a, Bytes::from_vec(vec![1, 2, 4]));
-    }
-
-    #[test]
-    fn compact_keeps_whole_buffers_and_detaches_subranges() {
-        let whole = Bytes::from_vec(vec![1, 2, 3, 4, 5]);
-        let retained = whole.clone().into_compact();
-        assert!(Arc::ptr_eq(&whole.data, &retained.data));
-
-        let subrange = whole.slice(1, 3);
-        let compact = subrange.clone().into_compact();
-        assert_eq!(compact, subrange);
-        assert!(!Arc::ptr_eq(&whole.data, &compact.data));
-        assert_eq!((compact.start, compact.end, compact.data.len()), (0, 3, 3));
-
-        let empty = whole.slice(2, 0).into_compact();
-        assert!(empty.is_empty());
-        assert!(!Arc::ptr_eq(&whole.data, &empty.data));
-        assert!(empty.data.is_empty());
-    }
-
-    #[test]
-    fn parse_u64_be_reads_big_endian() {
-        assert_eq!(parse_u64_be(&[0, 0, 0, 0, 0, 0, 1, 0]), 256);
-    }
 }

@@ -2,7 +2,7 @@
 //! specialized to a single 32-byte message: one padded 128-byte block, one
 //! 10-round compression. Verified against the C reference vectors.
 
-use super::shavite::{AES0, AES1, AES2, AES3, aes_rnk};
+use super::shavite::{aes_rnk, AES0, AES1, AES2, AES3};
 
 /// sphlib `AES_ROUND_LE` (keyed AES round on a 4-word column).
 #[inline(always)]
@@ -56,7 +56,7 @@ fn aes_2rounds(w: &mut [[u64; 2]; 16], n: usize, k: &mut [u32; 4]) {
     }
 }
 
-/// sphlib `SHIFT_ROW1`: W[a]←W[b]←W[c]←W[d]←old W[a].
+/// sphlib `SHIFT_ROW1` rotates `W[a] ← W[b] ← W[c] ← W[d] ← old W[a]`.
 #[inline(always)]
 fn shift_row1(w: &mut [[u64; 2]; 16], a: usize, b: usize, c: usize, d: usize) {
     w.swap(a, b);
@@ -71,7 +71,7 @@ fn shift_row2(w: &mut [[u64; 2]; 16], a: usize, b: usize, c: usize, d: usize) {
     w.swap(b, d);
 }
 
-/// sphlib `SHIFT_ROW3(a,b,c,d)` = `SHIFT_ROW1(d,c,b,a)`: W[a]←W[d]←…
+/// sphlib `SHIFT_ROW3(a,b,c,d)` = `SHIFT_ROW1(d,c,b,a)` rotates in reverse order.
 #[inline(always)]
 fn shift_row3(w: &mut [[u64; 2]; 16], a: usize, b: usize, c: usize, d: usize) {
     w.swap(c, d);

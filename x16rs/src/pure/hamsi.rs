@@ -3,7 +3,8 @@
 //! 32-byte message: four 8-byte P blocks, the 0x80 pad block, and the final
 //! length block. Verified against the C reference vectors.
 
-include!("hamsi_tables.rs");
+mod tables;
+pub use tables::*;
 
 /// The 32 permutation cells map to `{m0..mF, c0..cF}` in the fixed interleaved
 /// order the C `s00..s1F` defines use; cell index == `s` number.
@@ -130,8 +131,10 @@ fn block(h: &mut [u32; 16], msg8: &[u8; 8], final_block: bool) {
 /// Full 64-byte Hamsi-512 digest of the 32-byte message.
 pub fn hash64(msg: &[u8; 32]) -> [u8; 64] {
     let mut h = HAMSI_IV512;
-    for chunk in msg.chunks_exact(8) {
-        block(&mut h, chunk.try_into().unwrap(), false);
+    let mut input = msg.as_slice();
+    while let Some((chunk, rest)) = input.split_first_chunk::<8>() {
+        block(&mut h, chunk, false);
+        input = rest;
     }
     // close: pad block 0x80 || zeros, then the big-endian bit count 256.
     block(&mut h, &[0x80, 0, 0, 0, 0, 0, 0, 0], false);

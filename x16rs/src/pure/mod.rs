@@ -5,12 +5,10 @@
 //! 32-byte state per round, so every algorithm here is specialized to that
 //! shape: one padded 32-byte message, one finalization, a full 64-byte
 //! digest out. The chain keeps only the first 32 digest bytes between
-//! rounds, and selects the next algorithm with the low nibble of the last
-//! state byte — identical to `c_x16rs_hash` in x16rs-sys `src/x16rs.c`.
+//! rounds. The low nibble of byte 28 selects the next algorithm, matching
+//! the last little-endian word in the reference implementation.
 //!
-//! Porting contract for every algorithm (enforced by the vector tests in
-//! `tests/pure_vectors.rs`, generated from the C reference — see
-//! `gen/gen_vectors.c`):
+//! Each algorithm follows the same conventions.
 //!
 //! * faithful to the `SPH_LITTLE_ENDIAN` + `SPH_64` sphlib code path;
 //! * no allocation, no `unsafe`, no panics on any input: all arithmetic on

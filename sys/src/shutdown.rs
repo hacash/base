@@ -52,7 +52,6 @@ impl ShutdownHandle {
         self.inner.stopping.load(Ordering::Acquire)
     }
 
-
     /// Block until shutdown is requested.
     pub fn wait(&self) {
         let state = self.inner.state.lock().expect("shutdown handle");

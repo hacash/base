@@ -1,0 +1,15 @@
+[package]
+name = "hacash-api"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["http"]
+http = ["dep:axum", "dep:tokio"]
+
+[dependencies]
+sys = { package = "hacash-sys", path = "../sys" }
+serde = "1"
+serde_json = "1"
+axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio", "query", "json"] }
+tokio = { version = "1", optional = true, features = ["net", "sync", "time", "rt", "macros"] }

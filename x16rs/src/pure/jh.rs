@@ -516,9 +516,7 @@ fn compress(h: &mut [u64; 16], m: &[u64; 8]) {
     h2l ^= m2l;
     h3h ^= m3h;
     h3l ^= m3l;
-    e8!(
-        h0h, h0l, h1h, h1l, h2h, h2l, h3h, h3l, h4h, h4l, h5h, h5l, h6h, h6l, h7h, h7l
-    );
+    e8!(h0h, h0l, h1h, h1l, h2h, h2l, h3h, h3l, h4h, h4l, h5h, h5l, h6h, h6l, h7h, h7l);
     // INPUT_BUF2
     h4h ^= m0h;
     h4l ^= m0l;

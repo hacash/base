@@ -1,6 +1,5 @@
 use std::fmt;
 use std::ops::Deref;
-use std::sync::OnceLock;
 
 use sys::Ret;
 
@@ -51,8 +50,8 @@ macro_rules! fixed_uint {
             }
 
             pub fn zero_ref() -> &'static Self {
-                static Z: OnceLock<$name> = OnceLock::new();
-                Z.get_or_init(|| $name::from(0))
+                static ZERO: $name = $name::from(0);
+                &ZERO
             }
         }
 
@@ -86,8 +85,11 @@ macro_rules! fixed_uint {
             }
         }
 
-        impl Decode for $name {
-            fn decode(buf: &[u8]) -> Ret<(Self, usize)> {
+        impl<C: Copy> Decode<C> for $name {
+            fn validate(&self, _ctx: C) -> sys::Ret<()> {
+                Ok(())
+            }
+            fn decode(buf: &[u8], _ctx: C) -> Ret<(Self, usize)> {
                 if buf.len() < $n {
                     return normalf!("buffer too short for {}", stringify!($name));
                 }

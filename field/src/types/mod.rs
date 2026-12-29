@@ -2,7 +2,6 @@ mod bool;
 mod bytes_w;
 mod fixed;
 mod fold64;
-mod json_impls;
 mod list;
 mod timestamp;
 mod uint;

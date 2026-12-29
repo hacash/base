@@ -55,8 +55,11 @@ impl Encode for Fold64 {
     }
 }
 
-impl Decode for Fold64 {
-    fn decode(buf: &[u8]) -> Ret<(Self, usize)> {
+impl<C: Copy> Decode<C> for Fold64 {
+    fn validate(&self, _ctx: C) -> sys::Ret<()> {
+        Ok(())
+    }
+    fn decode(buf: &[u8], _ctx: C) -> Ret<(Self, usize)> {
         if buf.is_empty() {
             return normalf!("buffer too short for Fold64");
         }
