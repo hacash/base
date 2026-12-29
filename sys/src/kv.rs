@@ -54,6 +54,14 @@ pub trait StateDB: Send + Sync {
     fn snapshot(&self) -> Ret<Arc<dyn DBRead>>;
     fn write_sync(&self, writes: &[DBWrite<'_>]) -> Rerr;
 
+    /// Only backends that defer durable commits require an explicit barrier.
+    fn flush_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+    fn flush(&self) -> Rerr {
+        Ok(())
+    }
+
     fn get(&self, key: &[u8]) -> Ret<Option<Vec<u8>>> {
         self.snapshot()?.get(key)
     }
