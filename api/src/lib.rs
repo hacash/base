@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Query parsing, pagination and response values work without an HTTP runtime.
-//! Enable the default HTTP feature to serve routes with a shared shutdown gate.
+//! The default HTTP feature adds routing and a shared shutdown gate. Hosts
+//! supply the listener, execution and timer capabilities.
 
 #[cfg(feature = "http")]
 pub mod http;

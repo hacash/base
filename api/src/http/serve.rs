@@ -1,18 +1,30 @@
-//! Bind the HTTP listener and run the routers with their host limits and shutdown
-//! signal.
-
-use super::{middleware, response::HttpStatus, Output, Routes};
-use axum::extract::{DefaultBodyLimit, Request};
-use axum::middleware::Next;
-use axum::response::IntoResponse;
-use axum::Json;
+//! Route matching and request deadlines shared by HTTP backends.
+use super::response::{json_response, HttpStatus};
+use super::*;
+use futures::future::BoxFuture;
 use serde_json::json;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr};
 use sys::shutdown::ShutdownHandle;
-use sys::{errf, Rerr, Ret};
-use tokio::sync::Semaphore;
+use sys::Rerr;
+
+pub type ServiceTask = BoxFuture<'static, Rerr>;
+
+/// Bind before returning the future so the host can report startup failures.
+pub trait Server: Send + Sync {
+    fn serve(
+        &self,
+        routes: Routes,
+        config: ServerConfig,
+        max_body: usize,
+        stop: ShutdownHandle,
+    ) -> Ret<ServiceTask>;
+}
+
+pub trait Executor: Send + Sync {
+    fn spawn_blocking(&self, work: Box<dyn FnOnce() + Send>);
+    fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()>;
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ServerConfig {
@@ -34,81 +46,7 @@ impl Default for ServerConfig {
     }
 }
 
-impl Routes {
-    pub fn serve(
-        self,
-        config: ServerConfig,
-        max_body: usize,
-        stop: impl Into<ShutdownHandle>,
-    ) -> Ret<impl std::future::Future<Output = Rerr> + Send + 'static> {
-        let stop = stop.into();
-        let socket =
-            std::net::TcpListener::bind(SocketAddr::new(config.listen_ip, config.listen_port))
-                .map_err(|e| errf!("bind API: {e}"))?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|e| errf!("API socket: {e}"))?;
-        let listener =
-            tokio::net::TcpListener::from_std(socket).map_err(|e| errf!("API listener: {e}"))?;
-        let policy = self.policy;
-        let recovery = Arc::new(self.recovery);
-        let versioned = Arc::new(self.versioned);
-        let aliases = Arc::new(self.aliases);
-        let router =
-            self.router
-                .layer(middleware::from_fn(
-                    move |req: Request, next: Next| async move {
-                        tokio::time::timeout(Duration::from_secs(30), next.run(req))
-                            .await
-                            .unwrap_or_else(|_| policy.retry("request timeout"))
-                    },
-                ))
-                .merge(self.submissions.layer(middleware::from_fn(
-                    move |req: Request, next: Next| {
-                        let by = recovery.get(req.uri().path()).copied();
-                        async move {
-                            tokio::time::timeout(Duration::from_secs(30), next.run(req))
-                                .await
-                                .unwrap_or_else(|_| {
-                                    policy.render(Output::Json((policy.submission_timeout)(by)))
-                                })
-                        }
-                    },
-                )))
-                .merge(self.polls)
-                .layer(DefaultBodyLimit::max(max_body))
-                .layer(axum::Extension(stop.clone()))
-                .layer(axum::Extension(Arc::new(Semaphore::new(32))));
-        // Dispatch the version prefix before Axum matches the original routes.
-        let router = axum::Router::new()
-            .fallback_service(router)
-            .layer(middleware::from_fn(move |mut req: Request, next: Next| {
-                let v2 = !versioned.is_empty() && req.uri().path().starts_with("/v2/");
-                let invalid = v2 && !rewrite(&mut req, &versioned, &aliases);
-                async move {
-                    if invalid {
-                        let body = json!({
-                            "ret": 1, "code": "invalid_selector",
-                            "err": "invalid or conflicting path selector",
-                        });
-                        return finish(policy.render(Output::Json(body)), true);
-                    }
-                    finish(next.run(req).await, v2)
-                }
-            }));
-        Ok(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move { stop.cancelled().await })
-            .await
-            .map_err(|e| errf!("serve API: {e}"))
-        })
-    }
-}
-
-fn finish(mut r: axum::response::Response, v2: bool) -> axum::response::Response {
+fn finish(mut r: Response, v2: bool) -> Response {
     let status = r.status();
     if !status.is_success() {
         let code = match status.as_u16() {
@@ -118,7 +56,7 @@ fn finish(mut r: axum::response::Response, v2: bool) -> axum::response::Response
             _ => "http_error",
         };
         let allow = r.headers().get("allow").cloned();
-        r = Json(json!({"ret":1,"err":status.to_string(),"code":code})).into_response();
+        r = json_response(json!({"ret":1,"err":status.to_string(),"code":code}));
         if v2 {
             *r.status_mut() = status;
             if let Some(value) = allow {
@@ -130,18 +68,16 @@ fn finish(mut r: axum::response::Response, v2: bool) -> axum::response::Response
             *r.status_mut() = status;
         }
     }
-    r.headers_mut().insert(
-        "cache-control",
-        axum::http::HeaderValue::from_static("no-store"),
-    );
+    r.headers_mut()
+        .insert("cache-control", http::HeaderValue::from_static("no-store"));
     r
 }
 
-fn rewrite(req: &mut Request, paths: &[&str], aliases: &[super::ReadAlias]) -> bool {
-    let path = &req.uri().path()[3..];
+fn rewrite(req: &mut Uri, paths: &[&str], aliases: &[super::ReadAlias]) -> bool {
+    let path = &req.path()[3..];
     let mut target = None;
     if paths.contains(&path) {
-        target = Some(req.uri().path_and_query().unwrap().as_str()[3..].to_owned());
+        target = Some(req.path_and_query().unwrap().as_str()[3..].to_owned());
     } else {
         for alias in aliases {
             let Some(id) = path
@@ -153,9 +89,7 @@ fn rewrite(req: &mut Request, paths: &[&str], aliases: &[super::ReadAlias]) -> b
             if id.contains('/') || !paths.contains(&alias.target) {
                 continue;
             }
-            let Ok(axum::extract::Query(params)) =
-                axum::extract::Query::<super::Params>::try_from_uri(req.uri())
-            else {
+            let Ok(params) = parse_query(req) else {
                 return false;
             };
             if id.is_empty()
@@ -167,7 +101,7 @@ fn rewrite(req: &mut Request, paths: &[&str], aliases: &[super::ReadAlias]) -> b
             {
                 return false;
             }
-            let query = req.uri().query().unwrap_or_default();
+            let query = req.query().unwrap_or_default();
             target = Some(format!("{}?{}={}&{}", alias.target, alias.param, id, query));
             break;
         }
@@ -176,7 +110,197 @@ fn rewrite(req: &mut Request, paths: &[&str], aliases: &[super::ReadAlias]) -> b
         let Ok(uri) = target.parse() else {
             return false;
         };
-        *req.uri_mut() = uri;
+        *req = uri;
     }
     true
+}
+
+pub struct Service {
+    routes: Routes,
+    context: Context,
+    max_body: usize,
+}
+
+impl Service {
+    pub fn new(
+        routes: Routes,
+        executor: Arc<dyn Executor>,
+        max_body: usize,
+        stop: ShutdownHandle,
+    ) -> Self {
+        let context = Context {
+            policy: routes.policy,
+            retry_if: routes.retry_if,
+            slots: Arc::new(Slots::new(32)),
+            executor,
+            stop,
+        };
+        Self {
+            routes,
+            context,
+            max_body,
+        }
+    }
+
+    /// The backend reads the body only for routes that consume it.
+    pub async fn dispatch<F: Future<Output = Result<Body, StatusCode>>>(
+        &self,
+        method: Method,
+        mut uri: Uri,
+        peer: SocketAddr,
+        read_body: impl FnOnce(usize) -> F,
+    ) -> Response {
+        let paths = &self.routes.versioned;
+        let v2 = !paths.is_empty() && uri.path().starts_with("/v2/");
+        let mut response = if v2 && !rewrite(&mut uri, paths, &self.routes.aliases) {
+            self.context.policy.render(Output::Json(json!({
+                "ret": 1, "code": "invalid_selector",
+                "err": "invalid or conflicting path selector",
+            })))
+        } else {
+            self.match_route(&method, &uri, peer, read_body).await
+        };
+        response = finish(response, v2);
+        if method == Method::HEAD {
+            let len = response.body().len();
+            response.headers_mut().insert("content-length", len.into());
+            response.body_mut().clear();
+        }
+        response
+    }
+
+    async fn match_route<F: Future<Output = Result<Body, StatusCode>>>(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        peer: SocketAddr,
+        read_body: impl FnOnce(usize) -> F,
+    ) -> Response {
+        let path = uri.path();
+        let method = if method == Method::HEAD {
+            "GET"
+        } else {
+            method.as_str()
+        };
+        let handlers = &self.routes.handlers;
+        let Some(handler) = handlers.get(&(path, method)) else {
+            let allow = match (
+                handlers.contains_key(&(path, "GET")),
+                handlers.contains_key(&(path, "POST")),
+            ) {
+                (true, true) => "GET,HEAD,POST",
+                (true, false) => "GET,HEAD",
+                (false, true) => "POST",
+                (false, false) => return failure(StatusCode::NOT_FOUND),
+            };
+            let mut response = failure(StatusCode::METHOD_NOT_ALLOWED);
+            response
+                .headers_mut()
+                .insert("allow", http::HeaderValue::from_static(allow));
+            return response;
+        };
+        if let Handler::Document(body) = handler {
+            return http::Response::builder()
+                .header("content-type", "application/json")
+                .body(body.clone())
+                .unwrap();
+        }
+        let Ok(params) = parse_query(uri) else {
+            return failure(StatusCode::BAD_REQUEST);
+        };
+        let context = &self.context;
+        match handler {
+            Handler::Poll(poll) => poll(context.clone(), params).await,
+            Handler::Call(mode, call) => {
+                let request = async {
+                    let body = match read_body(self.max_body).await {
+                        Ok(body) if body.len() <= self.max_body => body,
+                        Ok(_) => return failure(StatusCode::PAYLOAD_TOO_LARGE),
+                        Err(status) => return failure(status),
+                    };
+                    self.call(*mode, call.clone(), peer, params, body).await
+                };
+                match select(
+                    std::pin::pin!(request),
+                    context.executor.sleep(Duration::from_secs(30)),
+                )
+                .await
+                {
+                    Either::Left((response, _)) => response,
+                    Either::Right(_) if *mode == Mode::Submit => {
+                        let by = self.routes.recovery.get(path).copied();
+                        context
+                            .policy
+                            .render(Output::Json((context.policy.submission_timeout)(by)))
+                    }
+                    Either::Right(_) => context.policy.retry("request timeout"),
+                }
+            }
+            Handler::Document(_) => unreachable!(),
+        }
+    }
+
+    async fn call(
+        &self,
+        mode: Mode,
+        handler: Call,
+        peer: SocketAddr,
+        params: Params,
+        body: Body,
+    ) -> Response {
+        let context = &self.context;
+        let policy = context.policy;
+        let limited = mode == Mode::Sandbox;
+        let busy = || {
+            policy.retry(if limited {
+                "sandbox busy"
+            } else {
+                "server busy"
+            })
+        };
+        let Some(hold) = context.stop.try_hold() else {
+            return policy.retry("server stopping");
+        };
+        let Some(permit) = context.slots.acquire() else {
+            return busy();
+        };
+        let guard = if limited {
+            let Some(guard) = self.routes.sandbox.acquire(peer.ip()) else {
+                return busy();
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        let deadline = Instant::now() + Duration::from_secs(if limited { 5 } else { 30 });
+        let task = context.blocking(move || {
+            let _guards = (hold, permit, guard);
+            handler(params, body, deadline).map(|out| policy.render(out))
+        });
+        let result = if limited {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match select(task, context.executor.sleep(remaining)).await {
+                Either::Left((result, _)) => result,
+                Either::Right(_) => return policy.error("sandbox_wall_clock_timeout"),
+            }
+        } else {
+            task.await
+        };
+        match result {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => policy.classified(error, context.retry_if),
+            Err(_) => policy.error("request task failed"),
+        }
+    }
+}
+
+fn failure(status: StatusCode) -> Response {
+    http::Response::builder()
+        .status(status)
+        .body(Body::new())
+        .unwrap()
+}
+
+fn parse_query(uri: &Uri) -> Result<Params, serde_urlencoded::de::Error> {
+    serde_urlencoded::from_str(uri.query().unwrap_or_default())
 }

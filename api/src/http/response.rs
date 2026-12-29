@@ -1,11 +1,10 @@
 //! Convert route results into binary or JSON responses, preserving retryable errors.
 
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use super::{Body, Response};
 use serde_json::{json, Value};
 
 use crate::Output;
-use axum::http::StatusCode;
+use http::StatusCode;
 
 /// The host owns its application error vocabulary, v2 status mapping,
 /// submission recovery hints, and continuation header.
@@ -46,12 +45,6 @@ impl Default for ResponsePolicy {
     }
 }
 
-impl IntoResponse for Output {
-    fn into_response(self) -> Response {
-        ResponsePolicy::default().render(self)
-    }
-}
-
 impl ResponsePolicy {
     pub(super) fn classified(
         self,
@@ -73,13 +66,13 @@ impl ResponsePolicy {
 
     pub(super) fn render(self, output: Output) -> Response {
         match output {
-            Output::Html(page) => axum::response::Html(page).into_response(),
+            Output::Html(page) => response("text/html; charset=utf-8", page),
             Output::Json(mut v) => {
                 if v.get("ret").is_none() {
                     v["ret"] = json!(0);
                 }
                 let status = (self.status)(&mut v);
-                let mut r = Json(v).into_response();
+                let mut r = json_response(v);
                 r.extensions_mut().insert(HttpStatus(status));
                 r
             }
@@ -88,18 +81,14 @@ impl ResponsePolicy {
                 binary,
                 next,
             } => {
-                let mut r = (
-                    [(
-                        "content-type",
-                        if binary {
-                            "application/octet-stream"
-                        } else {
-                            "text/plain"
-                        },
-                    )],
+                let mut r = response(
+                    if binary {
+                        "application/octet-stream"
+                    } else {
+                        "text/plain"
+                    },
                     bytes,
-                )
-                    .into_response();
+                );
                 if let Some(h) = next {
                     r.headers_mut().insert(self.next_header, h.into());
                 }
@@ -116,3 +105,17 @@ pub fn retry(message: impl ToString) -> Output {
 
 #[derive(Clone, Copy)]
 pub(super) struct HttpStatus(pub StatusCode);
+
+pub(super) fn json_response(value: Value) -> Response {
+    response(
+        "application/json",
+        serde_json::to_vec(&value).expect("JSON value"),
+    )
+}
+
+fn response(content_type: &'static str, body: impl Into<Body>) -> Response {
+    http::Response::builder()
+        .header("content-type", content_type)
+        .body(body.into())
+        .expect("response headers")
+}

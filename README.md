@@ -2,7 +2,7 @@
 
 This workspace builds independently. `hacash-field` provides general codecs and `hacash-sys` supplies errors, shared buffers and utilities. The sibling [protocol workspace](../protocol/README.md) defines addresses, amounts and transactions. It also owns the crate imported as `base::types`.
 
-[hacash-api](api/src/lib.rs) provides query parsing and response pagination. Its default `http` feature adds routing and serving with Axum and Tokio. Consumers that only need data types can disable default features.
+[hacash-api](api/src/lib.rs) provides query parsing and response pagination. Its default `http` feature adds transport-neutral routing, request deadlines and response handling. Hosts supply a `Server` and use `Service::dispatch` with their own `Executor`. The mainnet host uses [http-axum](../fullnodenext/http-axum/src/lib.rs). Consumers that only need data types can disable default features.
 
 Use `Routes::with_policy` and [ResponsePolicy](api/src/http/response.rs) to
 customize error bodies, HTTP statuses, submission timeouts and continuation

@@ -4,26 +4,23 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Query};
-use axum::middleware::{self};
-use axum::routing::{get, post};
-use axum::Router;
-use sys::shutdown::ShutdownHandle;
+use bytes::Bytes;
+use futures::future::{select, Either};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use sys::Ret;
-use tokio::sync::Semaphore;
 
 mod response;
-pub use axum::http::StatusCode;
+pub use bytes::Bytes as Body;
+pub use http::{Method, StatusCode, Uri};
+pub type Response = http::Response<Body>;
 pub use response::{retry, ResponsePolicy};
 
 mod sandbox;
 mod serve;
 use sandbox::Sandbox;
-pub use serve::ServerConfig;
+pub use serve::{Executor, Server, ServerConfig, Service, ServiceTask};
 
 pub use crate::{Output, Params};
-pub use axum::body::Bytes as Body;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -47,6 +44,15 @@ struct ReadAlias {
     conflicts: &'static [&'static str],
 }
 
+/// Register handlers independently of the HTTP transport.
+///
+/// A route table cannot start a listener without an injected backend.
+///
+/// ```compile_fail,E0599
+/// use hacash_api::http::{Routes, ServerConfig};
+/// let routes = Routes::default();
+/// routes.serve(ServerConfig::default(), 1024, sys::shutdown::ShutdownHandle::new());
+/// ```
 pub struct Routes {
     aliases: Vec<ReadAlias>,
     endpoints: Vec<Endpoint>,
@@ -55,9 +61,7 @@ pub struct Routes {
     versioned: Vec<&'static str>,
     retry_if: fn(&sys::Error) -> bool,
     policy: ResponsePolicy,
-    submissions: Router,
-    router: Router,
-    polls: Router,
+    handlers: HashMap<(&'static str, &'static str), Handler>,
     sandbox: Arc<Sandbox>,
 }
 impl Default for Routes {
@@ -77,9 +81,7 @@ impl Routes {
             endpoints: vec![],
             versioned: vec![],
             recovery: HashMap::new(),
-            router: Router::new(),
-            polls: Router::new(),
-            submissions: Router::new(),
+            handlers: HashMap::new(),
             sandbox: Arc::default(),
             retry_if,
             policy,
@@ -126,12 +128,14 @@ impl Routes {
 
     pub fn document(&mut self, path: &'static str, doc: serde_json::Value) {
         let bytes = Bytes::from(serde_json::to_vec(&doc).expect("JSON document"));
-        self.router = std::mem::take(&mut self.router).route(
-            path,
-            get(move || {
-                let body = bytes.clone();
-                async move { ([("content-type", "application/json")], body) }
-            }),
+        self.insert(path, "GET", Handler::Document(bytes));
+    }
+
+    fn insert(&mut self, path: &'static str, method: &'static str, handler: Handler) {
+        assert!(path.starts_with('/'), "invalid route path");
+        assert!(
+            self.handlers.insert((path, method), handler).is_none(),
+            "duplicate route"
         );
     }
 
@@ -174,54 +178,55 @@ impl Routes {
             path,
             mode: "long_poll",
         });
-        const LIMIT: usize = 128;
-        let retry_if = self.retry_if;
-        let policy = self.policy;
         let start = Arc::new(start);
-        let slots = Arc::new(Semaphore::new(LIMIT));
+        let slots = Arc::new(Slots::new(128));
         let counter = slots.clone();
-        let dispatch =
-            move |Query(params): Query<Params>,
-                  axum::Extension(stop): axum::Extension<ShutdownHandle>| {
-                let permit = slots.clone().try_acquire_owned();
-                let start = start.clone();
-                async move {
-                    let Ok(_permit) = permit else {
-                        return policy.retry("too many waiting requests");
+        let handler = move |context: Context, params: Params| {
+            let start = start.clone();
+            let slots = slots.clone();
+            let policy = context.policy;
+            let retry_if = context.retry_if;
+            Box::pin(async move {
+                let Some(_permit) = slots.acquire() else {
+                    return policy.retry("too many waiting requests");
+                };
+                let (wait, mut poll) = match start(params) {
+                    Ok(pair) => pair,
+                    Err(e) => return policy.classified(e, retry_if),
+                };
+                let deadline = Instant::now() + wait;
+                loop {
+                    let Some(hold) = context.stop.try_hold() else {
+                        return policy.retry("server stopping");
                     };
-                    let (wait, mut poll) = match start(params) {
-                        Ok(pair) => pair,
-                        Err(e) => return policy.classified(e, retry_if),
-                    };
-                    let deadline = Instant::now() + wait;
-                    loop {
-                        let Some(hold) = stop.try_hold() else {
-                            return policy.retry("server stopping");
-                        };
-                        let expired = Instant::now() >= deadline;
-                        let task = tokio::task::spawn_blocking(move || {
-                            let _hold = hold;
-                            (poll(expired), poll)
-                        });
-                        match task.await {
-                            Ok((Ok(Some(out)), _)) => return policy.render(out),
-                            Ok((Ok(None), next)) if !expired => poll = next,
-                            Ok((Ok(None), _)) => return policy.error("request timeout"),
-                            Ok((Err(e), _)) => return policy.classified(e, retry_if),
-                            Err(_) => return policy.error("request task failed"),
-                        }
-                        let delay = deadline
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(250));
-                        tokio::select! {
-                            _ = stop.cancelled() => return policy.retry("server stopping"),
-                            _ = tokio::time::sleep(delay) => {}
-                        }
+                    let expired = Instant::now() >= deadline;
+                    let task = context.blocking(move || {
+                        let _hold = hold;
+                        (poll(expired), poll)
+                    });
+                    match task.await {
+                        Ok((Ok(Some(out)), _)) => return policy.render(out),
+                        Ok((Ok(None), next)) if !expired => poll = next,
+                        Ok((Ok(None), _)) => return policy.error("request timeout"),
+                        Ok((Err(e), _)) => return policy.classified(e, retry_if),
+                        Err(_) => return policy.error("request task failed"),
+                    }
+                    let delay = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(250));
+                    if let Either::Left(_) = select(
+                        std::pin::pin!(context.stop.cancelled()),
+                        context.executor.sleep(delay),
+                    )
+                    .await
+                    {
+                        return policy.retry("server stopping");
                     }
                 }
-            };
-        self.polls = std::mem::take(&mut self.polls).route(path, get(dispatch));
-        move || LIMIT - counter.available_permits()
+            }) as futures::future::BoxFuture<'static, Response>
+        };
+        self.insert(path, "GET", Handler::Poll(Arc::new(handler)));
+        move || counter.active.load(Ordering::Relaxed)
     }
 
     pub fn sandbox_get(
@@ -256,66 +261,73 @@ impl Routes {
                 Mode::Submit => "submit",
             },
         });
-        let limited = mode == Mode::Sandbox;
-        let retry_if = self.retry_if;
-        let policy = self.policy;
-        let sandbox = self.sandbox.clone();
-        let handler = Arc::new(handler);
-        let dispatch = move |Query(params): Query<Params>,
-                             shutdown: axum::Extension<ShutdownHandle>,
-                             slots: axum::Extension<Arc<Semaphore>>,
-                             ConnectInfo(peer): ConnectInfo<SocketAddr>,
-                             body: Bytes| {
-            let sandbox = sandbox.clone();
-            let f = handler.clone();
-            async move {
-                let busy = || {
-                    if limited {
-                        policy.retry("sandbox busy")
-                    } else {
-                        policy.retry("server busy")
-                    }
-                };
-                let Some(hold) = shutdown.try_hold() else {
-                    return policy.retry("server stopping");
-                };
-                let Ok(permit) = slots.0.try_acquire_owned() else {
-                    return busy();
-                };
-                let guard = if limited {
-                    let Some(g) = sandbox.acquire(peer.ip()) else {
-                        return busy();
-                    };
-                    Some(g)
-                } else {
-                    None
-                };
-                let deadline = Instant::now() + Duration::from_secs(if limited { 5 } else { 30 });
-                let task = tokio::task::spawn_blocking(move || {
-                    let _guards = (hold, permit, guard);
-                    f(params, body, deadline).map(|out| policy.render(out))
-                });
-                let result = if limited {
-                    match tokio::time::timeout_at(deadline.into(), task).await {
-                        Ok(result) => result,
-                        Err(_) => return policy.error("sandbox_wall_clock_timeout"),
-                    }
-                } else {
-                    task.await
-                };
-                match result {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => policy.classified(e, retry_if),
-                    Err(_) => policy.error("request task failed"),
-                }
-            }
-        };
-        let router = if mode == Mode::Submit {
-            &mut self.submissions
-        } else {
-            &mut self.router
-        };
-        *router =
-            std::mem::take(router).route(path, if write { post(dispatch) } else { get(dispatch) });
+        self.insert(
+            path,
+            if write { "POST" } else { "GET" },
+            Handler::Call(mode, Arc::new(handler)),
+        );
+    }
+}
+
+type Call = Arc<dyn Fn(Params, Bytes, Instant) -> Ret<Output> + Send + Sync>;
+
+enum Handler {
+    Document(Body),
+    Call(Mode, Call),
+    Poll(
+        Arc<dyn Fn(Context, Params) -> futures::future::BoxFuture<'static, Response> + Send + Sync>,
+    ),
+}
+
+struct Slots {
+    limit: usize,
+    active: AtomicUsize,
+}
+
+impl Slots {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            active: AtomicUsize::new(0),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> Option<Permit> {
+        self.active
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < self.limit).then_some(count + 1)
+            })
+            .ok()?;
+        Some(Permit(self.clone()))
+    }
+}
+
+struct Permit(Arc<Slots>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+struct Context {
+    policy: ResponsePolicy,
+    retry_if: fn(&sys::Error) -> bool,
+    slots: Arc<Slots>,
+    executor: Arc<dyn Executor>,
+    stop: sys::shutdown::ShutdownHandle,
+}
+
+impl Context {
+    fn blocking<T: Send + 'static>(
+        &self,
+        task: impl FnOnce() -> T + Send + 'static,
+    ) -> futures::channel::oneshot::Receiver<T> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.executor.spawn_blocking(Box::new(move || {
+            let _ = tx.send(task());
+        }));
+        rx
     }
 }
