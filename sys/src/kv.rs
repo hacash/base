@@ -16,6 +16,15 @@ pub mod codes {
     pub const STORAGE_CORRUPT: &str = "engine_storage_corrupt";
 }
 
+/// Exclusive upper bound for a byte prefix, or no limit for an empty
+/// prefix or one consisting entirely of 0xff.
+pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let i = prefix.iter().rposition(|&b| b != u8::MAX)?;
+    let mut end = prefix[..=i].to_vec();
+    end[i] += 1;
+    Some(end)
+}
+
 /// An immutable view of one database generation. Prefix scans visit full
 /// keys in ascending byte order and propagate any underlying read error.
 pub trait DBRead: Send + Sync {
@@ -31,6 +40,22 @@ pub trait DBRead: Send + Sync {
             }
         })?;
         result
+    }
+
+    /// Inclusive first and last full keys of the matching range. Backends
+    /// with two-way cursors can skip the intervening keys and all values.
+    fn prefix_bounds(&self, prefix: &[u8]) -> Ret<Option<(Vec<u8>, Vec<u8>)>> {
+        let mut bounds: Option<(Vec<u8>, Vec<u8>)> = None;
+        self.try_scan_prefix(prefix, &mut |key, _| {
+            if let Some((_, last)) = &mut bounds {
+                last.clear();
+                last.extend_from_slice(key);
+            } else {
+                bounds = Some((key.to_vec(), key.to_vec()));
+            }
+            Ok(())
+        })?;
+        Ok(bounds)
     }
 
     fn is_empty(&self) -> Ret<bool> {
