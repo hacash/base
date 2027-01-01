@@ -22,7 +22,7 @@ fn dimensions() -> Option<(usize, usize)> {
         if std::env::var_os("TERM").as_deref() == Some("dumb".as_ref()) {
             return None;
         }
-        let size = rustix::termios::tcgetwinsize(io::stderr()).ok()?;
+        let size = rustix::termios::tcgetwinsize(io::stdout()).ok()?;
         if size.ws_col > 1 && size.ws_row > 1 {
             return Some((size.ws_col as usize - 1, size.ws_row as usize - 1));
         }
@@ -32,7 +32,7 @@ fn dimensions() -> Option<(usize, usize)> {
 
 fn render(progress: bool, change: impl FnOnce(&mut Console, &mut dyn Write, bool)) {
     let mut console = CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = io::stderr().lock();
+    let mut out = io::stdout().lock();
     let size = if !progress && console.rows.is_empty() && console.shown == 0 {
         None
     } else {
@@ -45,7 +45,9 @@ fn render(progress: bool, change: impl FnOnce(&mut Console, &mut dyn Write, bool
     console.shown = 0;
     if let Some((width, height)) = size {
         for (_, row) in console.rows.iter().take(height) {
-            let _ = writeln!(out, "{:.width$}", row);
+            // A wide peer name can consume more columns than its character
+            // count. Bound by UTF-8 bytes so a redraw still erases one row.
+            let _ = writeln!(out, "{}", &row[..row.floor_char_boundary(width)]);
         }
         console.shown = height.min(console.rows.len());
     }
@@ -55,15 +57,35 @@ fn render(progress: bool, change: impl FnOnce(&mut Console, &mut dyn Write, bool
 pub fn error(args: fmt::Arguments<'_>) {
     let message = args.to_string();
     render(false, |_, out, _| {
+        // Finish clearing a transient row before writing on the other stream.
+        let _ = out.flush();
+        let _ = writeln!(io::stderr().lock(), "{message}");
+    });
+}
+
+pub fn line(message: &str) {
+    render(false, |_, out, _| {
         let _ = writeln!(out, "{message}");
     });
 }
-pub fn line(message: &str) {
-    render(false, |_, _, _| {
-        let mut out = io::stdout().lock();
-        let _ = writeln!(out, "{message}");
-        let _ = out.flush();
-    });
+
+/// Rate-limit identical recoverable diagnostics. Fatal errors bypass this path.
+pub fn warning(args: fmt::Arguments<'_>) {
+    use std::time::{Duration, Instant};
+    static RECENT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+    let mut message = args.to_string();
+    message.retain(|c| !c.is_control());
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    recent.retain(|(_, at)| at.elapsed() < Duration::from_secs(60));
+    if recent.iter().any(|(text, _)| text == &message) {
+        return;
+    }
+    if recent.len() == 64 {
+        recent.remove(0);
+    }
+    recent.push((message.clone(), Instant::now()));
+    drop(recent);
+    error(format_args!("{message}"));
 }
 
 #[macro_export]
@@ -124,12 +146,24 @@ impl Message {
 pub struct Progress(Arc<()>);
 impl Progress {
     pub fn update(&self, done: bool, args: fmt::Arguments<'_>) {
+        self.render(done, false, args);
+    }
+
+    /// Show a temporary row only on interactive terminals. Pipes receive
+    /// the completed message via update(true, ...) instead.
+    pub fn preview(&self, args: fmt::Arguments<'_>) {
+        self.render(false, true, args);
+    }
+
+    fn render(&self, done: bool, terminal_only: bool, args: fmt::Arguments<'_>) {
         let mut text = args.to_string();
         text.retain(|c| !c.is_control());
         render(true, |console, out, tty| {
             if done || !tty {
                 self.remove(console);
-                let _ = writeln!(out, "{text}");
+                if !terminal_only {
+                    let _ = writeln!(out, "{text}");
+                }
             } else if let Some((_, row)) = console
                 .rows
                 .iter_mut()

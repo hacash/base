@@ -130,6 +130,12 @@ impl Error {
         self
     }
 
+    /// Disallow recovery at this boundary without losing diagnostic or storage details.
+    pub fn into_fault(mut self) -> Self {
+        self.kind = ErrorKind::Fault;
+        self
+    }
+
     pub fn is_revert(&self) -> bool {
         self.kind == ErrorKind::Revert
     }
@@ -138,34 +144,33 @@ impl Error {
         self.kind == ErrorKind::Fault
     }
 
-    /// Two reverts stay revert. Any fault makes the result a fault.
-    /// A fatal code on either side is kept.
+    /// Fatal storage faults outrank ordinary faults, which outrank reverts.
+    /// Keep the first error on ties. Fill missing details from the secondary.
     pub fn merge_upgrade(self, other: Self) -> Self {
-        let kind = self.kind.merge_upgrade(other.kind);
-        let self_primary = !matches!(
-            (self.kind, other.kind),
-            (ErrorKind::Revert, ErrorKind::Fault)
-        );
-        let (mut primary, secondary) = if self_primary {
+        let priority = |e: &Self| (e.is_fatal(), e.is_fault());
+        let (mut primary, secondary) = if priority(&self) >= priority(&other) {
             (self, other)
         } else {
             (other, self)
         };
-        if secondary.is_fatal() && !primary.is_fatal() {
-            primary.code = secondary.code;
-            primary.origin = secondary.origin;
-            primary.domain = secondary.domain;
-            primary.extra_class = secondary.extra_class.or(primary.extra_class);
+        if primary.is_fatal() {
+            primary.kind = ErrorKind::Fault;
+        }
+        primary.extra_class = primary.extra_class.or(secondary.extra_class);
+        let detail = if secondary.msg.is_empty() {
+            String::new()
+        } else if secondary.is_fatal() {
+            format!("[abort] {}", secondary.msg)
+        } else if secondary.is_revert() {
+            secondary.to_string()
         } else {
-            primary.extra_class = primary.extra_class.or(secondary.extra_class);
+            secondary.msg
+        };
+        if !detail.is_empty() && !primary.msg.contains(&detail) {
+            primary.msg.push_str(" | secondary: ");
+            primary.msg.push_str(&detail);
         }
-        if !secondary.msg.is_empty() && !primary.msg.contains(&secondary.msg) {
-            primary.msg = format!("{} | secondary: {}", primary.msg, secondary.msg);
-        }
-        primary.kind = kind;
-        if primary.value.is_none() {
-            primary.value = secondary.value;
-        }
+        primary.value = primary.value.or(secondary.value);
         primary
     }
 }
