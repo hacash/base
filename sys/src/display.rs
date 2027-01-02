@@ -7,13 +7,35 @@ use std::{
 };
 
 static CONSOLE: Mutex<Console> = Mutex::new(Console {
+    replaceable: None,
     rows: Vec::new(),
     shown: 0,
 });
 
 struct Console {
+    replaceable: Option<(Arc<()>, String)>,
     rows: Vec<(Arc<()>, String)>,
     shown: usize,
+}
+
+impl Console {
+    // When another message breaks the run, make the latest value permanent.
+    fn commit_line(&mut self, out: &mut dyn Write) {
+        if let Some((_, text)) = self.replaceable.take() {
+            let _ = writeln!(out, "{text}");
+        }
+    }
+
+    fn replace(&mut self, out: &mut dyn Write, owner: &Arc<()>, text: String) {
+        if let Some((current, row)) = &mut self.replaceable {
+            if Arc::ptr_eq(current, owner) {
+                *row = text;
+                return;
+            }
+            self.commit_line(out);
+        }
+        self.replaceable = Some((Arc::clone(owner), text));
+    }
 }
 
 fn dimensions() -> Option<(usize, usize)> {
@@ -44,19 +66,21 @@ fn render(progress: bool, change: impl FnOnce(&mut Console, &mut dyn Write, bool
     change(&mut console, &mut out, size.is_some());
     console.shown = 0;
     if let Some((width, height)) = size {
-        for (_, row) in console.rows.iter().take(height) {
+        let rows = console.replaceable.iter().chain(&console.rows);
+        for (_, row) in rows.take(height) {
             // A wide peer name can consume more columns than its character
             // count. Bound by UTF-8 bytes so a redraw still erases one row.
             let _ = writeln!(out, "{}", &row[..row.floor_char_boundary(width)]);
         }
-        console.shown = height.min(console.rows.len());
+        console.shown = height.min(console.replaceable.iter().len() + console.rows.len());
     }
     let _ = out.flush();
 }
 
 pub fn error(args: fmt::Arguments<'_>) {
     let message = args.to_string();
-    render(false, |_, out, _| {
+    render(false, |console, out, _| {
+        console.commit_line(out);
         // Finish clearing a transient row before writing on the other stream.
         let _ = out.flush();
         let _ = writeln!(io::stderr().lock(), "{message}");
@@ -64,7 +88,8 @@ pub fn error(args: fmt::Arguments<'_>) {
 }
 
 pub fn line(message: &str) {
-    render(false, |_, out, _| {
+    render(false, |console, out, _| {
+        console.commit_line(out);
         let _ = writeln!(out, "{message}");
     });
 }
@@ -141,6 +166,36 @@ impl Message {
     }
 }
 
+/// Consecutive writes through the same handle keep only the latest line.
+/// Terminals show it immediately. Files and pipes get one line when another
+/// message is printed or the handle is dropped. Use one handle per producer.
+#[derive(Default)]
+pub struct ReplaceableLine(Arc<()>);
+
+impl ReplaceableLine {
+    pub fn update(&self, args: fmt::Arguments<'_>) {
+        let mut text = args.to_string();
+        text.retain(|c| !c.is_control());
+        render(true, |console, out, _| console.replace(out, &self.0, text));
+    }
+}
+
+impl Drop for ReplaceableLine {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.0) > 1 {
+            render(true, |console, out, _| {
+                if console
+                    .replaceable
+                    .as_ref()
+                    .is_some_and(|(owner, _)| Arc::ptr_eq(owner, &self.0))
+                {
+                    console.commit_line(out);
+                }
+            });
+        }
+    }
+}
+
 /// Shared handle for one transient row. Only complete frames enter the console.
 #[derive(Default)]
 pub struct Progress(Arc<()>);
@@ -162,6 +217,7 @@ impl Progress {
             if done || !tty {
                 self.remove(console);
                 if !terminal_only {
+                    console.commit_line(out);
                     let _ = writeln!(out, "{text}");
                 }
             } else if let Some((_, row)) = console
@@ -186,5 +242,35 @@ impl Drop for Progress {
         if Arc::strong_count(&self.0) > 1 {
             render(false, |console, _, _| self.remove(console));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_consecutive_updates_from_the_same_handle_collapse() {
+        let mut console = Console {
+            replaceable: None,
+            rows: Vec::new(),
+            shown: 0,
+        };
+        let mut out = Vec::new();
+        let p2p = Arc::new(());
+        let index = Arc::new(());
+        for text in ["7 peers", "7 peers", "8 peers"] {
+            console.replace(&mut out, &p2p, text.into());
+        }
+        assert!(out.is_empty());
+        console.commit_line(&mut out);
+        writeln!(out, "block").unwrap();
+        console.replace(&mut out, &p2p, "8 peers".into());
+        console.replace(&mut out, &index, "indexed 1".into());
+        console.replace(&mut out, &index, "indexed 2".into());
+        console.replace(&mut out, &p2p, "9 peers".into());
+        console.commit_line(&mut out);
+        console.commit_line(&mut out);
+        assert_eq!(out, b"8 peers\nblock\n8 peers\nindexed 2\n9 peers\n");
     }
 }

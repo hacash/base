@@ -146,21 +146,70 @@ impl Service {
     pub async fn dispatch<F: Future<Output = Result<Body, StatusCode>>>(
         &self,
         method: Method,
+        uri: Uri,
+        peer: SocketAddr,
+        read_body: impl FnOnce(usize) -> F,
+    ) -> Response {
+        self.dispatch_with_headers(method, uri, http::HeaderMap::new(), peer, read_body)
+            .await
+    }
+
+    /// Preserve request headers for mounted applications. Built-in routes
+    /// keep the node's normal parameter parsing and v1/v2 response policies.
+    pub async fn dispatch_with_headers<F: Future<Output = Result<Body, StatusCode>>>(
+        &self,
+        method: Method,
         mut uri: Uri,
+        headers: http::HeaderMap,
         peer: SocketAddr,
         read_body: impl FnOnce(usize) -> F,
     ) -> Response {
         let paths = &self.routes.versioned;
         let v2 = !paths.is_empty() && uri.path().starts_with("/v2/");
-        let mut response = if v2 && !rewrite(&mut uri, paths, &self.routes.aliases) {
-            self.context.policy.render(Output::Json(json!({
-                "ret": 1, "code": "invalid_selector",
-                "err": "invalid or conflicting path selector",
-            })))
+        let mut response = if let Some(mount) = self
+            .routes
+            .mounts
+            .iter()
+            .find(|m| uri.path().starts_with(m.prefix))
+        {
+            let request = async {
+                let Some(_hold) = self.context.stop.try_hold() else {
+                    return failure(StatusCode::SERVICE_UNAVAILABLE);
+                };
+                let Some(_slot) = self.context.slots.acquire() else {
+                    return failure(StatusCode::SERVICE_UNAVAILABLE);
+                };
+                let body = match read_body(self.max_body).await {
+                    Ok(body) if body.len() <= self.max_body => body,
+                    Ok(_) => return failure(StatusCode::PAYLOAD_TOO_LARGE),
+                    Err(status) => return failure(status),
+                };
+                let mut req = http::Request::new(body);
+                *req.method_mut() = method.clone();
+                *req.uri_mut() = uri;
+                *req.headers_mut() = headers;
+                (mount.handle)(req).await
+            };
+            match select(
+                std::pin::pin!(request),
+                self.context.executor.sleep(Duration::from_secs(30)),
+            )
+            .await
+            {
+                Either::Left((response, _)) => response,
+                Either::Right(_) => failure(StatusCode::GATEWAY_TIMEOUT),
+            }
         } else {
-            self.match_route(&method, &uri, peer, read_body).await
+            let response = if v2 && !rewrite(&mut uri, paths, &self.routes.aliases) {
+                self.context.policy.render(Output::Json(json!({
+                    "ret": 1, "code": "invalid_selector",
+                    "err": "invalid or conflicting path selector",
+                })))
+            } else {
+                self.match_route(&method, &uri, peer, read_body).await
+            };
+            finish(response, v2)
         };
-        response = finish(response, v2);
         if method == Method::HEAD {
             let len = response.body().len();
             response.headers_mut().insert("content-length", len.into());

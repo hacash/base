@@ -54,6 +54,7 @@ struct ReadAlias {
 /// routes.serve(ServerConfig::default(), 1024, sys::shutdown::ShutdownHandle::new());
 /// ```
 pub struct Routes {
+    mounts: Vec<Mount>,
     aliases: Vec<ReadAlias>,
     endpoints: Vec<Endpoint>,
     response_limit: usize,
@@ -76,6 +77,7 @@ impl Routes {
 
     pub fn with_policy(retry_if: fn(&sys::Error) -> bool, policy: ResponsePolicy) -> Self {
         Self {
+            mounts: Vec::new(),
             aliases: vec![],
             response_limit: ServerConfig::default().max_size,
             endpoints: vec![],
@@ -131,8 +133,37 @@ impl Routes {
         self.insert(path, "GET", Handler::Document(bytes));
     }
 
+    /// Delegate an independent HTTP namespace, including its response format,
+    /// to the host. A mounted prefix owns complete path segments.
+    pub fn mount<F, Fut>(&mut self, prefix: &'static str, handler: F)
+    where
+        F: Fn(http::Request<Body>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Response> + Send + 'static,
+    {
+        assert!(prefix.starts_with('/') && prefix.ends_with('/') && prefix.len() > 2);
+        assert!(!prefix.starts_with("/v2/"), "reserved API namespace");
+        assert!(
+            self.mounts
+                .iter()
+                .all(|m| !prefix.starts_with(m.prefix) && !m.prefix.starts_with(prefix))
+                && self
+                    .handlers
+                    .keys()
+                    .all(|(path, _)| !path.starts_with(prefix)),
+            "overlapping HTTP mount"
+        );
+        self.mounts.push(Mount {
+            prefix,
+            handle: Box::new(move |request| Box::pin(handler(request))),
+        });
+    }
+
     fn insert(&mut self, path: &'static str, method: &'static str, handler: Handler) {
         assert!(path.starts_with('/'), "invalid route path");
+        assert!(
+            self.mounts.iter().all(|m| !path.starts_with(m.prefix)),
+            "overlapping HTTP mount"
+        );
         assert!(
             self.handlers.insert((path, method), handler).is_none(),
             "duplicate route"
@@ -270,6 +301,13 @@ impl Routes {
 }
 
 type Call = Arc<dyn Fn(Params, Bytes, Instant) -> Ret<Output> + Send + Sync>;
+
+struct Mount {
+    prefix: &'static str,
+    handle: Box<
+        dyn Fn(http::Request<Body>) -> futures::future::BoxFuture<'static, Response> + Send + Sync,
+    >,
+}
 
 enum Handler {
     Document(Body),
